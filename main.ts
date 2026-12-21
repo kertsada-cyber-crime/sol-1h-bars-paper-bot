@@ -100,12 +100,15 @@ class Desk {
   recordFills(state: BarsState, batch: Batch): void {
     for (const f of batch.fills) {
       if (f.status !== 'filled') continue;
+      const price = BigInt(f.price);
+      if (price <= 0n) continue; // guard: a fill without a real price carries no entry
+      if (!this.closes.has(f.symbol)) continue; // guard: only track fills for symbols we follow
       if (f.side === 'buy') {
         const kind: Sleeve = f.client_id.startsWith('mom-') ? 'mom' : 'dip';
         this.trades.set(f.symbol, {
           kind,
-          entry: BigInt(f.price),
-          peak: BigInt(f.price),
+          entry: price,
+          peak: price,
           seq: batch.seq,
           staged: false,
         });
@@ -179,6 +182,12 @@ class Desk {
   /** Exit orders for every held position whose rule fired. */
   exits(state: BarsState, seq: number): SellInput[] {
     const out: SellInput[] = [];
+    // Price thresholds as exact BigInt cross-products: now*10000 against
+    // base*(10000+bps), so a +4% take-profit is `atOrAbove(now, entry, 400)`.
+    const atOrAbove = (now: bigint, base: bigint, bps: number): boolean =>
+      now * 10000n >= base * BigInt(10000 + bps);
+    const atOrBelow = (now: bigint, base: bigint, bps: number): boolean =>
+      now * 10000n <= base * BigInt(10000 + bps);
     for (const [symbol, p] of state.positions) {
       const t = this.trades.get(symbol);
       const now = state.close(symbol);
@@ -189,22 +198,22 @@ class Desk {
         if (t.kind === 'dip') {
           if (t.staged) {
             // Runner: ride to +8%, trail -3% from the peak, or time-stop.
-            if (now * 10000n >= t.entry * BigInt(10000 + CFG.dipTp2Bps)) sell = true;
-            else if (now * 10000n <= t.peak * BigInt(10000 + CFG.dipTrailBps)) sell = true;
-            else if (now * 10000n <= t.entry * BigInt(10000 + CFG.dipSlBps)) sell = true;
+            if (atOrAbove(now, t.entry, CFG.dipTp2Bps)) sell = true;
+            else if (atOrBelow(now, t.peak, CFG.dipTrailBps)) sell = true;
+            else if (atOrBelow(now, t.entry, CFG.dipSlBps)) sell = true;
             else if (seq - t.seq >= CFG.dipMaxHoldRunner) sell = true;
-          } else if (now * 10000n >= t.entry * BigInt(10000 + CFG.dipTpBps)) {
+          } else if (atOrAbove(now, t.entry, CFG.dipTpBps)) {
             // First take-profit: bank half, let half ride.
             partial = true;
             sell = true;
-          } else if (now * 10000n <= t.entry * BigInt(10000 + CFG.dipSlBps)) sell = true; // stop loss
+          } else if (atOrBelow(now, t.entry, CFG.dipSlBps)) sell = true; // stop loss
           else if (seq - t.seq >= CFG.dipMaxHold) sell = true; // time stop
         } else {
           const r24 = this.retBps(symbol, seq, 24);
           const avg = this.sma(symbol, seq);
           if (r24 !== null && r24 < 0n) sell = true; // trend broke
           else if (avg !== null && now < avg) sell = true; // under the average
-          else if (now * 10000n <= t.peak * BigInt(10000 + CFG.momTrailBps)) sell = true; // trailing stop
+          else if (atOrBelow(now, t.peak, CFG.momTrailBps)) sell = true; // trailing stop
         }
         if (now > t.peak) t.peak = now;
       }
